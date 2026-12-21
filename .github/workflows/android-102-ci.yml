@@ -1,0 +1,186 @@
+name: Android 102 CI (All 8 Apps One Release + Scope Guard)
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "Target app ('all' or one of master/admin/merchant/store/pos/rider/account/stock)"
+        required: true
+        default: "all"
+        type: choice
+        options: [ all, master, admin, merchant, store, pos, rider, account, stock ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-102-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scope-guard:
+    name: Verify Android-Only Scope (Zero Web/PWA/Server Edits)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify no Web/PWA/Server files exist in Android repo
+        run: |
+          if find . -maxdepth 3 \( -name "*.gs" -o -name "sw.js" -o -name "wrangler.toml" \) | grep -q .; then
+            echo "ERROR: Forbidden Web/PWA/Server file detected in Android-only repo!"
+            exit 1
+          fi
+          echo "OK: Android-only repository scope verified."
+
+  prepare-matrix:
+    name: Resolve Whitelisted App Matrix & Version
+    needs: scope-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      apps: ${{ steps.resolve.outputs.apps }}
+      expected_count: ${{ steps.resolve.outputs.expected_count }}
+      version_name: ${{ steps.resolve.outputs.version_name }}
+      version_code: ${{ steps.resolve.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: resolve
+        name: Whitelist app selection & read version from gradle.properties
+        env:
+          REQ_APP: ${{ github.event_name == 'workflow_dispatch' && inputs.app || 'all' }}
+        run: |
+          ALL_APPS='["master","admin","merchant","store","pos","rider","account","stock"]'
+          if [ "$REQ_APP" = "all" ]; then
+            APPS_JSON="$ALL_APPS"
+          else
+            if ! echo "$ALL_APPS" | jq -e --arg a "$REQ_APP" 'index($a) != null' >/dev/null; then
+              echo "ERROR: Invalid app '$REQ_APP'"
+              exit 1
+            fi
+            APPS_JSON=$(jq -nc --arg a "$REQ_APP" '[$a]')
+          fi
+          VNAME=$(grep '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2 | tr -d '\r')
+          VCODE=$(grep '^APP_VERSION_CODE=' gradle.properties | cut -d= -f2 | tr -d '\r')
+          COUNT=$(echo "$APPS_JSON" | jq 'length')
+          echo "apps=$APPS_JSON" >> "$GITHUB_OUTPUT"
+          echo "expected_count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VNAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VCODE" >> "$GITHUB_OUTPUT"
+
+  unit-tests:
+    name: Core Business Rules Unit Tests
+    needs: prepare-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Run :core:model unit tests
+        run: gradle :core:model:test --stacktrace
+
+  build-debug-matrix:
+    name: Build Debug APK (${{ matrix.app }})
+    needs: [ prepare-matrix, unit-tests ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        app: ${{ fromJSON(needs.prepare-matrix.outputs.apps) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Assemble Debug APK & Lint
+        env:
+          ANDROID_API_BASE_URL: ${{ vars.ANDROID_STAGING_API_URL }}
+        run: gradle :app-${{ matrix.app }}:assembleDebug :app-${{ matrix.app }}:lintDebug --stacktrace
+      - name: Verify APK, Generate SHA256SUMS & Validated JSON Manifest
+        env:
+          APP_CODE: ${{ matrix.app }}
+          VNAME: ${{ needs.prepare-matrix.outputs.version_name }}
+          VCODE: ${{ needs.prepare-matrix.outputs.version_code }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          APK=$(find "app-${APP_CODE}/build/outputs/apk/debug" -name "*.apk" | head -n 1)
+          test -n "$APK"
+          mkdir -p "dist/${APP_CODE}"
+          OUT_APK="dist/${APP_CODE}/102-${APP_CODE}-v${VNAME}-build${VCODE}-debug.apk"
+          cp "$APK" "$OUT_APK"
+          APK_SHA=$(sha256sum "$OUT_APK" | awk '{print $1}')
+          sha256sum "$OUT_APK" > "dist/${APP_CODE}/SHA256SUMS.txt"
+          jq -n \
+            --arg app "$APP_CODE" \
+            --arg variant "debug" \
+            --arg versionName "$VNAME" \
+            --argjson versionCode "$VCODE" \
+            --arg commit "$COMMIT_SHA" \
+            --arg sha256 "$APK_SHA" \
+            --arg file "$(basename "$OUT_APK")" \
+            '{app:$app, variant:$variant, versionName:$versionName, versionCode:$versionCode, commit:$commit, sha256:$sha256, file:$file}' \
+            > "dist/${APP_CODE}/manifest.json"
+          jq empty "dist/${APP_CODE}/manifest.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-debug-${{ matrix.app }}
+          path: dist/${{ matrix.app }}/
+          retention-days: 14
+
+  ci-summary:
+    name: Verify Completeness & Bundle All-8 Debug ZIP
+    if: always()
+    needs: [ prepare-matrix, build-debug-matrix ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded
+      - name: Verify every requested app artifact by exact name
+        env:
+          APPS_JSON: ${{ needs.prepare-matrix.outputs.apps }}
+          VNAME: ${{ needs.prepare-matrix.outputs.version_name }}
+          VCODE: ${{ needs.prepare-matrix.outputs.version_code }}
+        run: |
+          MISSING=0
+          for app in $(echo "$APPS_JSON" | jq -r '.[]'); do
+            if [ ! -f "downloaded/apk-debug-${app}/manifest.json" ]; then
+              echo "MISSING ARTIFACT: ${app}"
+              MISSING=1
+            else
+              echo "VERIFIED: ${app} -> $(jq -c . "downloaded/apk-debug-${app}/manifest.json")"
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            echo "ERROR: Not all requested apps succeeded. Refusing to create All-8 ZIP."
+            exit 1
+          fi
+          COUNT=$(echo "$APPS_JSON" | jq 'length')
+          if [ "$COUNT" -eq 8 ]; then
+            mkdir -p bundle
+            find downloaded -name "*.apk" -exec cp {} bundle/ \;
+            find downloaded -name "SHA256SUMS.txt" -exec cat {} + > bundle/SHA256SUMS-ALL-8.txt
+            (cd bundle && zip -r "../102-Android-All-8-Apps-v${VNAME}-build${VCODE}-debug.zip" .)
+          fi
+      - uses: actions/upload-artifact@v4
+        if: needs.prepare-matrix.outputs.expected_count == '8'
+        with:
+          name: 102-Android-All-8-Apps-Debug-Bundle
+          path: 102-Android-All-8-Apps-*-debug.zip
+          retention-days: 14
