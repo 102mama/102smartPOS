@@ -48,10 +48,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: resolve
-        name: Whitelist app selection & read version from gradle.properties
+        name: Auto-extract ZIP & resolve app matrix
         env:
           REQ_APP: ${{ github.event_name == 'workflow_dispatch' && inputs.app || 'all' }}
         run: |
+          ZIP_FILE=$(ls -1t 102-marketings-android-*.zip 2>/dev/null | head -n 1 || true)
+          if [ ! -f gradle.properties ] && [ -n "$ZIP_FILE" ]; then
+            echo "Extracting $ZIP_FILE ..."
+            unzip -o -q "$ZIP_FILE" -x ".github/*"
+          fi
           ALL_APPS='["master","admin","merchant","store","pos","rider","account","stock"]'
           if [ "$REQ_APP" = "all" ]; then
             APPS_JSON="$ALL_APPS"
@@ -77,6 +82,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Auto-extract Android ZIP if uploaded as archive
+        run: |
+          ZIP_FILE=$(ls -1t 102-marketings-android-*.zip 2>/dev/null | head -n 1 || true)
+          if [ ! -f settings.gradle.kts ] && [ -n "$ZIP_FILE" ]; then
+            echo "Extracting $ZIP_FILE ..."
+            unzip -o -q "$ZIP_FILE" -x ".github/*"
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -99,6 +111,13 @@ jobs:
         app: ${{ fromJSON(needs.prepare-matrix.outputs.apps) }}
     steps:
       - uses: actions/checkout@v4
+      - name: Auto-extract Android ZIP if uploaded as archive
+        run: |
+          ZIP_FILE=$(ls -1t 102-marketings-android-*.zip 2>/dev/null | head -n 1 || true)
+          if [ ! -f settings.gradle.kts ] && [ -n "$ZIP_FILE" ]; then
+            echo "Extracting $ZIP_FILE ..."
+            unzip -o -q "$ZIP_FILE" -x ".github/*"
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
